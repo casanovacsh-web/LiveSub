@@ -142,6 +142,11 @@ jobs:
           import java.io.OutputStream;
           import java.net.HttpURLConnection;
           import java.net.URL;
+          import java.net.URLEncoder;
+          import java.nio.charset.StandardCharsets;
+          import java.io.ByteArrayOutputStream;
+
+          import org.json.JSONArray;
           import java.util.zip.ZipEntry;
           import java.util.zip.ZipInputStream;
 
@@ -238,6 +243,45 @@ jobs:
                       throw new IOException("모델 폴더를 찾지 못했습니다");
                   }
                   new File(dir, ".ready").createNewFile();
+              }
+
+              /** 기기 번역 모델이 없을 때 쓰는 온라인 번역. 실패하면 null. */
+              static String onlineTranslate(String text, String lang) {
+                  HttpURLConnection conn = null;
+                  try {
+                      String sl = "ja".equals(lang) ? "ja" : "zh-CN";
+                      URL url = new URL("https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl="
+                              + sl + "&tl=ko&q=" + URLEncoder.encode(text, "UTF-8"));
+                      conn = (HttpURLConnection) url.openConnection();
+                      conn.setConnectTimeout(5000);
+                      conn.setReadTimeout(5000);
+                      if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
+                          return null;
+                      }
+                      ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                      try (InputStream in = conn.getInputStream()) {
+                          byte[] buf = new byte[8192];
+                          int n;
+                          while ((n = in.read(buf)) > 0) {
+                              bos.write(buf, 0, n);
+                          }
+                      }
+                      JSONArray parts = new JSONArray(new String(bos.toByteArray(), StandardCharsets.UTF_8)).getJSONArray(0);
+                      StringBuilder sb = new StringBuilder();
+                      for (int i = 0; i < parts.length(); i++) {
+                          JSONArray part = parts.optJSONArray(i);
+                          if (part != null && !part.isNull(0)) {
+                              sb.append(part.optString(0, ""));
+                          }
+                      }
+                      return sb.toString();
+                  } catch (Exception e) {
+                      return null;
+                  } finally {
+                      if (conn != null) {
+                          conn.disconnect();
+                      }
+                  }
               }
 
               static Translator translator(String lang) {
@@ -427,20 +471,50 @@ jobs:
               }
 
               private void prepareTranslator(String lang) {
-                  setStatus("번역 모델 준비 중… (처음 한 번만, 약 30MB)");
+                  final long start = System.currentTimeMillis();
+                  final boolean[] done = {false};
                   Translator t = ModelStore.translator(lang);
+                  Runnable tick = new Runnable() {
+                      @Override
+                      public void run() {
+                          if (done[0]) {
+                              return;
+                          }
+                          long sec = (System.currentTimeMillis() - start) / 1000;
+                          if (sec >= 45) {
+                              done[0] = true;
+                              requestCapture("기기 번역 모델 받기가 늦어져 온라인 번역으로 시작합니다.");
+                              return;
+                          }
+                          setStatus("번역 모델 준비 중… " + sec + "초 경과 (최대 45초 후 자동 진행)");
+                          ui.postDelayed(this, 1000);
+                      }
+                  };
+                  ui.post(tick);
                   t.downloadModelIfNeeded()
                           .addOnSuccessListener(unused -> {
                               t.close();
-                              setStatus("화면 공유 안내에서 '전체 화면'을 고르고 시작을 누르세요.");
-                              MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
-                              startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
+                              if (done[0]) {
+                                  return;
+                              }
+                              done[0] = true;
+                              requestCapture("번역 모델 준비 완료.");
                           })
                           .addOnFailureListener(e -> {
                               t.close();
-                              setStatus("번역 모델 준비 실패: " + e.getMessage());
-                              startBtn.setEnabled(true);
+                              if (done[0]) {
+                                  return;
+                              }
+                              done[0] = true;
+                              requestCapture("기기 번역 모델을 받지 못해 온라인 번역으로 시작합니다.");
                           });
+              }
+
+              private void requestCapture(String msg) {
+                  startBtn.setEnabled(true);
+                  setStatus(msg + "\n화면 공유 안내에서 '전체 화면'을 고르고 시작을 누르세요.");
+                  MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
+                  startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
               }
 
               @Override
@@ -520,12 +594,19 @@ jobs:
           import android.widget.LinearLayout;
           import android.widget.TextView;
 
+          import com.google.android.gms.tasks.Tasks;
+          import com.google.mlkit.common.model.RemoteModelManager;
+          import com.google.mlkit.nl.translate.TranslateLanguage;
+          import com.google.mlkit.nl.translate.TranslateRemoteModel;
           import com.google.mlkit.nl.translate.Translator;
 
           import org.json.JSONObject;
           import org.vosk.Model;
           import org.vosk.Recognizer;
 
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
           import java.util.concurrent.atomic.AtomicBoolean;
           import java.util.concurrent.atomic.AtomicInteger;
 
@@ -545,6 +626,9 @@ jobs:
               private final Handler ui = new Handler(Looper.getMainLooper());
               private final AtomicInteger seq = new AtomicInteger();
               private int shownSeq = 0;
+              private final ExecutorService net = Executors.newSingleThreadExecutor();
+              private volatile boolean useOnline = true;
+              private volatile String curLang = "ja";
 
               private MediaProjection projection;
               private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
@@ -632,7 +716,11 @@ jobs:
                       Translator translator = null;
                       try {
                           setTexts("", "음성인식 준비 중…");
-                          translator = ModelStore.translator(lang);
+                          curLang = lang;
+                          useOnline = !modelsReady(lang);
+                          if (!useOnline) {
+                              translator = ModelStore.translator(lang);
+                          }
                           model = new Model(ModelStore.voskDir(this, lang).getAbsolutePath());
                           rec = new Recognizer(model, (float) SAMPLE_RATE);
 
@@ -655,7 +743,7 @@ jobs:
                                   .setAudioPlaybackCaptureConfig(cfg)
                                   .build();
                           record.startRecording();
-                          setTexts("", "듣는 중… 영상을 재생하세요");
+                          setTexts("", useOnline ? "듣는 중… 영상을 재생하세요 (온라인 번역)" : "듣는 중… 영상을 재생하세요");
 
                           short[] buf = new short[SAMPLE_RATE / 10]; // 0.1초 단위
                           String lastPartial = "";
@@ -672,7 +760,7 @@ jobs:
                                   String text = clean(field(rec.getResult(), "text"));
                                   lastPartial = "";
                                   if (!text.isEmpty()) {
-                                      translate(translator, text);
+                                      translate(translator, text, true);
                                   }
                               } else {
                                   String partial = clean(field(rec.getPartialResult(), "partial"));
@@ -681,7 +769,7 @@ jobs:
                                       long now = SystemClock.uptimeMillis();
                                       if (now - lastPartialTranslate > PARTIAL_TRANSLATE_MS) {
                                           lastPartialTranslate = now;
-                                          translate(translator, partial);
+                                          translate(translator, partial, false);
                                       } else {
                                           setSource(partial);
                                       }
@@ -711,15 +799,43 @@ jobs:
                   }, "caption-worker").start();
               }
 
-              private void translate(Translator translator, String text) {
-                  final int id = seq.incrementAndGet();
-                  setSource(text);
-                  translator.translate(text).addOnSuccessListener(result -> {
-                      if (id >= shownSeq && dstView != null) {
+              private boolean modelsReady(String lang) {
+                  try {
+                      RemoteModelManager mm = RemoteModelManager.getInstance();
+                      String src = "ja".equals(lang) ? TranslateLanguage.JAPANESE : TranslateLanguage.CHINESE;
+                      boolean a = Tasks.await(mm.isModelDownloaded(new TranslateRemoteModel.Builder(src).build()), 3, TimeUnit.SECONDS);
+                      boolean b = Tasks.await(mm.isModelDownloaded(new TranslateRemoteModel.Builder(TranslateLanguage.KOREAN).build()), 3, TimeUnit.SECONDS);
+                      return a && b;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
+              private void showResult(int id, String result) {
+                  ui.post(() -> {
+                      if (result != null && id >= shownSeq && dstView != null) {
                           shownSeq = id;
                           dstView.setText(result);
                       }
                   });
+              }
+
+              private void translate(Translator translator, String text, boolean isFinal) {
+                  final int id = seq.incrementAndGet();
+                  setSource(text);
+                  if (useOnline || translator == null) {
+                      final String lang = curLang;
+                      net.execute(() -> {
+                          if (!isFinal && id != seq.get()) {
+                              return; // 더 새로운 문장이 있으면 건너뜀
+                          }
+                          showResult(id, ModelStore.onlineTranslate(text, lang));
+                      });
+                      return;
+                  }
+                  translator.translate(text)
+                          .addOnSuccessListener(result -> showResult(id, result))
+                          .addOnFailureListener(e -> net.execute(() -> showResult(id, ModelStore.onlineTranslate(text, curLang))));
               }
 
               private static String field(String json, String key) {

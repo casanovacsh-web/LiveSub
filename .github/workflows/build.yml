@@ -1,0 +1,875 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'LIVESUB_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "LiveSub"
+          include ':app'
+          LIVESUB_EOF
+          mkdir -p "$(dirname build.gradle)"
+          cat > build.gradle <<'LIVESUB_EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          LIVESUB_EOF
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'LIVESUB_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          LIVESUB_EOF
+          mkdir -p "$(dirname app/build.gradle)"
+          cat > app/build.gradle <<'LIVESUB_EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.livesub.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.livesub.app'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  ndk {
+                      abiFilters 'arm64-v8a', 'armeabi-v7a'
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+          }
+
+          dependencies {
+              // 오프라인 음성 인식 (일본어/중국어)
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+              // 기기 내 번역 (무료, 오프라인)
+              implementation 'com.google.mlkit:translate:17.0.3'
+          }
+          LIVESUB_EOF
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'LIVESUB_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:label="실시간 번역 자막"
+                  android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".CaptionService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          LIVESUB_EOF
+          mkdir -p "$(dirname app/src/main/java/com/livesub/app/ModelStore.java)"
+          cat > app/src/main/java/com/livesub/app/ModelStore.java <<'LIVESUB_EOF'
+          package com.livesub.app;
+
+          import android.content.Context;
+
+          import com.google.mlkit.nl.translate.TranslateLanguage;
+          import com.google.mlkit.nl.translate.Translation;
+          import com.google.mlkit.nl.translate.Translator;
+          import com.google.mlkit.nl.translate.TranslatorOptions;
+
+          import java.io.BufferedInputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipInputStream;
+
+          /** 음성인식(Vosk) 모델 다운로드와 번역기(ML Kit) 생성을 담당한다. */
+          final class ModelStore {
+
+              interface Progress {
+                  void on(String message);
+              }
+
+              private ModelStore() {
+              }
+
+              static String voskDirName(String lang) {
+                  return "ja".equals(lang) ? "vosk-model-small-ja-0.22" : "vosk-model-small-cn-0.22";
+              }
+
+              static File voskDir(Context c, String lang) {
+                  return new File(c.getFilesDir(), voskDirName(lang));
+              }
+
+              static void ensureVosk(Context c, String lang, Progress p) throws IOException {
+                  File dir = voskDir(c, lang);
+                  if (new File(dir, ".ready").exists()) {
+                      return;
+                  }
+                  String name = voskDirName(lang);
+                  File zip = new File(c.getCacheDir(), name + ".zip");
+                  URL url = new URL("https://alphacephei.com/vosk/models/" + name + ".zip");
+
+                  p.on("음성인식 모델 다운로드 시작 (약 50MB, 처음 한 번만)");
+                  HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                  conn.setInstanceFollowRedirects(true);
+                  conn.setConnectTimeout(20000);
+                  conn.setReadTimeout(60000);
+                  try {
+                      int code = conn.getResponseCode();
+                      if (code != HttpURLConnection.HTTP_OK) {
+                          throw new IOException("모델 다운로드 실패 (HTTP " + code + ")");
+                      }
+                      long total = conn.getContentLengthLong();
+                      try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                           OutputStream out = new FileOutputStream(zip)) {
+                          byte[] buf = new byte[65536];
+                          long got = 0;
+                          long lastPct = -1;
+                          int n;
+                          while ((n = in.read(buf)) > 0) {
+                              out.write(buf, 0, n);
+                              got += n;
+                              if (total > 0) {
+                                  long pct = got * 100 / total;
+                                  if (pct != lastPct) {
+                                      lastPct = pct;
+                                      p.on("음성인식 모델 다운로드 중 " + pct + "%");
+                                  }
+                              }
+                          }
+                      }
+                  } finally {
+                      conn.disconnect();
+                  }
+
+                  p.on("모델 압축 푸는 중…");
+                  File root = c.getFilesDir();
+                  String rootPath = root.getCanonicalPath() + File.separator;
+                  try (ZipInputStream zin = new ZipInputStream(new BufferedInputStream(new FileInputStream(zip)))) {
+                      ZipEntry e;
+                      byte[] buf = new byte[65536];
+                      while ((e = zin.getNextEntry()) != null) {
+                          File f = new File(root, e.getName());
+                          if (!f.getCanonicalPath().startsWith(rootPath)) {
+                              throw new IOException("잘못된 압축 파일");
+                          }
+                          if (e.isDirectory()) {
+                              f.mkdirs();
+                          } else {
+                              File parent = f.getParentFile();
+                              if (parent != null) {
+                                  parent.mkdirs();
+                              }
+                              try (OutputStream o = new FileOutputStream(f)) {
+                                  int k;
+                                  while ((k = zin.read(buf)) > 0) {
+                                      o.write(buf, 0, k);
+                                  }
+                              }
+                          }
+                      }
+                  } finally {
+                      zip.delete();
+                  }
+                  if (!dir.isDirectory()) {
+                      throw new IOException("모델 폴더를 찾지 못했습니다");
+                  }
+                  new File(dir, ".ready").createNewFile();
+              }
+
+              static Translator translator(String lang) {
+                  TranslatorOptions options = new TranslatorOptions.Builder()
+                          .setSourceLanguage("ja".equals(lang) ? TranslateLanguage.JAPANESE : TranslateLanguage.CHINESE)
+                          .setTargetLanguage(TranslateLanguage.KOREAN)
+                          .build();
+                  return Translation.getClient(options);
+              }
+          }
+          LIVESUB_EOF
+          mkdir -p "$(dirname app/src/main/java/com/livesub/app/MainActivity.java)"
+          cat > app/src/main/java/com/livesub/app/MainActivity.java <<'LIVESUB_EOF'
+          package com.livesub.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.media.projection.MediaProjectionManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.RadioButton;
+          import android.widget.RadioGroup;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import com.google.mlkit.nl.translate.Translator;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends Activity {
+
+              private static final int REQ_PERM = 1;
+              private static final int REQ_CAPTURE = 2;
+              private static final int ID_JA = 101;
+              private static final int ID_ZH = 102;
+
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private TextView status;
+              private RadioGroup langGroup;
+              private Button startBtn;
+              private SharedPreferences prefs;
+              private boolean waitingOverlay;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  prefs = getSharedPreferences("settings", MODE_PRIVATE);
+
+                  int pad = dp(20);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(pad, pad, pad, pad);
+
+                  TextView title = new TextView(this);
+                  title.setText("영상 실시간 번역 자막");
+                  title.setTextSize(24);
+                  title.setTextColor(Color.BLACK);
+                  root.addView(title);
+
+                  TextView langLabel = new TextView(this);
+                  langLabel.setText("\n영상 언어 선택");
+                  langLabel.setTextSize(16);
+                  root.addView(langLabel);
+
+                  langGroup = new RadioGroup(this);
+                  RadioButton ja = new RadioButton(this);
+                  ja.setId(ID_JA);
+                  ja.setText("일본어 → 한국어");
+                  ja.setTextSize(18);
+                  RadioButton zh = new RadioButton(this);
+                  zh.setId(ID_ZH);
+                  zh.setText("중국어 → 한국어");
+                  zh.setTextSize(18);
+                  langGroup.addView(ja);
+                  langGroup.addView(zh);
+                  langGroup.check("zh".equals(prefs.getString("lang", "ja")) ? ID_ZH : ID_JA);
+                  root.addView(langGroup);
+
+                  startBtn = new Button(this);
+                  startBtn.setText("자막 시작");
+                  startBtn.setTextSize(18);
+                  startBtn.setOnClickListener(v -> beginSetup());
+                  root.addView(startBtn);
+
+                  Button stopBtn = new Button(this);
+                  stopBtn.setText("자막 끄기");
+                  stopBtn.setTextSize(18);
+                  stopBtn.setOnClickListener(v -> {
+                      stopService(new Intent(this, CaptionService.class));
+                      setStatus("자막을 껐습니다.");
+                  });
+                  root.addView(stopBtn);
+
+                  status = new TextView(this);
+                  status.setTextSize(16);
+                  status.setTextColor(0xFF1565C0);
+                  status.setPadding(0, dp(16), 0, dp(16));
+                  status.setText("언어를 고르고 [자막 시작]을 누르세요.");
+                  root.addView(status);
+
+                  TextView help = new TextView(this);
+                  help.setTextSize(14);
+                  help.setText("사용 방법\n"
+                          + "1. [자막 시작]을 누르고 권한을 허용합니다.\n"
+                          + "2. 처음 한 번은 음성인식·번역 모델을 내려받습니다 (와이파이 권장).\n"
+                          + "3. 화면 공유 안내가 나오면 '전체 화면'을 고르고 시작을 누릅니다.\n"
+                          + "4. 브라우저로 가서 영상을 재생하면 화면 아래에 한국어 자막이 뜹니다.\n"
+                          + "5. 자막 상자는 손가락으로 위아래로 옮길 수 있습니다.\n"
+                          + "6. 끌 때는 알림창의 [끄기] 또는 이 화면의 [자막 끄기]를 누릅니다.\n\n"
+                          + "※ 넷플릭스 등 녹화가 막힌 앱의 소리는 가져올 수 없습니다.");
+                  help.setGravity(Gravity.START);
+                  root.addView(help);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(root);
+                  setContentView(scroll);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (waitingOverlay) {
+                      waitingOverlay = false;
+                      if (Settings.canDrawOverlays(this)) {
+                          beginSetup();
+                      } else {
+                          setStatus("'다른 앱 위에 표시' 권한이 필요합니다. 다시 [자막 시작]을 눌러 주세요.");
+                      }
+                  }
+              }
+
+              private String selectedLang() {
+                  return langGroup.getCheckedRadioButtonId() == ID_ZH ? "zh" : "ja";
+              }
+
+              private void beginSetup() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      setStatus("목록에서 이 앱을 찾아 '다른 앱 위에 표시'를 켠 뒤 돌아오세요.");
+                      waitingOverlay = true;
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getPackageName())));
+                      return;
+                  }
+
+                  List<String> need = new ArrayList<>();
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      need.add(Manifest.permission.RECORD_AUDIO);
+                  }
+                  if (Build.VERSION.SDK_INT >= 33
+                          && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                          && !prefs.getBoolean("askedNotif", false)) {
+                      need.add(Manifest.permission.POST_NOTIFICATIONS);
+                      prefs.edit().putBoolean("askedNotif", true).apply();
+                  }
+                  if (!need.isEmpty()) {
+                      requestPermissions(need.toArray(new String[0]), REQ_PERM);
+                      return;
+                  }
+
+                  String lang = selectedLang();
+                  prefs.edit().putString("lang", lang).apply();
+                  startBtn.setEnabled(false);
+                  setStatus("준비 중…");
+
+                  new Thread(() -> {
+                      try {
+                          ModelStore.ensureVosk(this, lang, this::setStatus);
+                      } catch (Exception e) {
+                          setStatus("음성인식 모델 준비 실패: " + e.getMessage() + "\n인터넷 연결을 확인하고 다시 시도하세요.");
+                          ui.post(() -> startBtn.setEnabled(true));
+                          return;
+                      }
+                      ui.post(() -> prepareTranslator(lang));
+                  }).start();
+              }
+
+              private void prepareTranslator(String lang) {
+                  setStatus("번역 모델 준비 중… (처음 한 번만, 약 30MB)");
+                  Translator t = ModelStore.translator(lang);
+                  t.downloadModelIfNeeded()
+                          .addOnSuccessListener(unused -> {
+                              t.close();
+                              setStatus("화면 공유 안내에서 '전체 화면'을 고르고 시작을 누르세요.");
+                              MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
+                              startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
+                          })
+                          .addOnFailureListener(e -> {
+                              t.close();
+                              setStatus("번역 모델 준비 실패: " + e.getMessage());
+                              startBtn.setEnabled(true);
+                          });
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode != REQ_PERM) {
+                      return;
+                  }
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                      beginSetup();
+                  } else {
+                      setStatus("소리를 가져오려면 '오디오 녹음' 권한이 필요합니다. 다시 [자막 시작]을 눌러 허용해 주세요.");
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode != REQ_CAPTURE) {
+                      return;
+                  }
+                  startBtn.setEnabled(true);
+                  if (resultCode != RESULT_OK || data == null) {
+                      setStatus("화면 공유가 취소되었습니다. 다시 [자막 시작]을 눌러 주세요.");
+                      return;
+                  }
+                  Intent svc = new Intent(this, CaptionService.class)
+                          .setAction(CaptionService.ACTION_START)
+                          .putExtra(CaptionService.EXTRA_CODE, resultCode)
+                          .putExtra(CaptionService.EXTRA_DATA, data)
+                          .putExtra(CaptionService.EXTRA_LANG, selectedLang());
+                  startForegroundService(svc);
+                  setStatus("자막 실행 중! 이제 브라우저로 가서 영상을 재생하세요.");
+                  moveTaskToBack(true);
+              }
+
+              private void setStatus(String msg) {
+                  ui.post(() -> status.setText(msg));
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+          }
+          LIVESUB_EOF
+          mkdir -p "$(dirname app/src/main/java/com/livesub/app/CaptionService.java)"
+          cat > app/src/main/java/com/livesub/app/CaptionService.java <<'LIVESUB_EOF'
+          package com.livesub.app;
+
+          import android.annotation.SuppressLint;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.Icon;
+          import android.media.AudioAttributes;
+          import android.media.AudioFormat;
+          import android.media.AudioPlaybackCaptureConfiguration;
+          import android.media.AudioRecord;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.SystemClock;
+          import android.text.TextUtils;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          import com.google.mlkit.nl.translate.Translator;
+
+          import org.json.JSONObject;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+
+          import java.util.concurrent.atomic.AtomicBoolean;
+          import java.util.concurrent.atomic.AtomicInteger;
+
+          /** 재생 중인 소리를 받아 음성인식 → 번역 → 화면 위 자막으로 보여주는 서비스. */
+          public class CaptionService extends Service {
+
+              static final String ACTION_START = "com.livesub.app.START";
+              static final String ACTION_STOP = "com.livesub.app.STOP";
+              static final String EXTRA_CODE = "code";
+              static final String EXTRA_DATA = "data";
+              static final String EXTRA_LANG = "lang";
+
+              private static final String CHANNEL = "captions";
+              private static final int SAMPLE_RATE = 16000;
+              private static final long PARTIAL_TRANSLATE_MS = 900;
+
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private final AtomicInteger seq = new AtomicInteger();
+              private int shownSeq = 0;
+
+              private MediaProjection projection;
+              private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
+                  @Override
+                  public void onStop() {
+                      stopSelf();
+                  }
+              };
+              private AtomicBoolean active;
+              private WindowManager wm;
+              private LinearLayout overlay;
+              private TextView srcView;
+              private TextView dstView;
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent == null || ACTION_STOP.equals(intent.getAction())) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+
+                  startForegroundWithNotice();
+                  stopCapture();
+
+                  int code = intent.getIntExtra(EXTRA_CODE, 0);
+                  Intent data = intent.getParcelableExtra(EXTRA_DATA);
+                  String lang = intent.getStringExtra(EXTRA_LANG);
+                  if (lang == null) {
+                      lang = "ja";
+                  }
+                  if (data == null) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+
+                  MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
+                  try {
+                      projection = mpm.getMediaProjection(code, data);
+                  } catch (Exception e) {
+                      projection = null;
+                  }
+                  if (projection == null) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  projection.registerCallback(projectionCallback, ui);
+
+                  showOverlay();
+                  startCapture(lang);
+                  return START_NOT_STICKY;
+              }
+
+              private void startForegroundWithNotice() {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(
+                          new NotificationChannel(CHANNEL, "실시간 자막", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent stop = PendingIntent.getService(this, 1,
+                          new Intent(this, CaptionService.class).setAction(ACTION_STOP),
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  Notification n = new Notification.Builder(this, CHANNEL)
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setContentTitle("실시간 번역 자막 실행 중")
+                          .setContentText("끄려면 [끄기]를 누르세요")
+                          .setOngoing(true)
+                          .addAction(new Notification.Action.Builder((Icon) null, "끄기", stop).build())
+                          .build();
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+              }
+
+              @SuppressLint("MissingPermission")
+              private void startCapture(String lang) {
+                  final AtomicBoolean running = new AtomicBoolean(true);
+                  active = running;
+                  final MediaProjection proj = projection;
+
+                  new Thread(() -> {
+                      Model model = null;
+                      Recognizer rec = null;
+                      AudioRecord record = null;
+                      Translator translator = null;
+                      try {
+                          setTexts("", "음성인식 준비 중…");
+                          translator = ModelStore.translator(lang);
+                          model = new Model(ModelStore.voskDir(this, lang).getAbsolutePath());
+                          rec = new Recognizer(model, (float) SAMPLE_RATE);
+
+                          AudioPlaybackCaptureConfiguration cfg =
+                                  new AudioPlaybackCaptureConfiguration.Builder(proj)
+                                          .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                                          .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                                          .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                                          .build();
+                          AudioFormat fmt = new AudioFormat.Builder()
+                                  .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                  .setSampleRate(SAMPLE_RATE)
+                                  .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                                  .build();
+                          int min = AudioRecord.getMinBufferSize(SAMPLE_RATE,
+                                  AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                          record = new AudioRecord.Builder()
+                                  .setAudioFormat(fmt)
+                                  .setBufferSizeInBytes(Math.max(min * 4, 32000))
+                                  .setAudioPlaybackCaptureConfig(cfg)
+                                  .build();
+                          record.startRecording();
+                          setTexts("", "듣는 중… 영상을 재생하세요");
+
+                          short[] buf = new short[SAMPLE_RATE / 10]; // 0.1초 단위
+                          String lastPartial = "";
+                          long lastPartialTranslate = 0;
+                          while (running.get()) {
+                              int n = record.read(buf, 0, buf.length);
+                              if (n < 0) {
+                                  break;
+                              }
+                              if (n == 0) {
+                                  continue;
+                              }
+                              if (rec.acceptWaveForm(buf, n)) {
+                                  String text = clean(field(rec.getResult(), "text"));
+                                  lastPartial = "";
+                                  if (!text.isEmpty()) {
+                                      translate(translator, text);
+                                  }
+                              } else {
+                                  String partial = clean(field(rec.getPartialResult(), "partial"));
+                                  if (!partial.isEmpty() && !partial.equals(lastPartial)) {
+                                      lastPartial = partial;
+                                      long now = SystemClock.uptimeMillis();
+                                      if (now - lastPartialTranslate > PARTIAL_TRANSLATE_MS) {
+                                          lastPartialTranslate = now;
+                                          translate(translator, partial);
+                                      } else {
+                                          setSource(partial);
+                                      }
+                                  }
+                              }
+                          }
+                      } catch (Throwable e) {
+                          setTexts("", "오류: " + e.getMessage());
+                      } finally {
+                          if (record != null) {
+                              try {
+                                  record.stop();
+                              } catch (Exception ignored) {
+                              }
+                              record.release();
+                          }
+                          if (rec != null) {
+                              rec.close();
+                          }
+                          if (model != null) {
+                              model.close();
+                          }
+                          if (translator != null) {
+                              translator.close();
+                          }
+                      }
+                  }, "caption-worker").start();
+              }
+
+              private void translate(Translator translator, String text) {
+                  final int id = seq.incrementAndGet();
+                  setSource(text);
+                  translator.translate(text).addOnSuccessListener(result -> {
+                      if (id >= shownSeq && dstView != null) {
+                          shownSeq = id;
+                          dstView.setText(result);
+                      }
+                  });
+              }
+
+              private static String field(String json, String key) {
+                  try {
+                      return new JSONObject(json).optString(key, "");
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+
+              /** 일본어·중국어 인식 결과의 단어 사이 공백을 없앤다. */
+              private static String clean(String s) {
+                  return s == null ? "" : s.replace(" ", "").trim();
+              }
+
+              private void setSource(String src) {
+                  ui.post(() -> {
+                      if (srcView != null) {
+                          srcView.setText(src);
+                      }
+                  });
+              }
+
+              private void setTexts(String src, String dst) {
+                  ui.post(() -> {
+                      if (srcView != null) {
+                          srcView.setText(src);
+                      }
+                      if (dstView != null) {
+                          dstView.setText(dst);
+                      }
+                  });
+              }
+
+              @SuppressLint("ClickableViewAccessibility")
+              private void showOverlay() {
+                  if (overlay != null) {
+                      return;
+                  }
+                  wm = getSystemService(WindowManager.class);
+
+                  overlay = new LinearLayout(this);
+                  overlay.setOrientation(LinearLayout.VERTICAL);
+                  overlay.setPadding(dp(14), dp(8), dp(14), dp(10));
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(0xB3000000);
+                  bg.setCornerRadius(dp(12));
+                  overlay.setBackground(bg);
+
+                  srcView = new TextView(this);
+                  srcView.setTextColor(0xFFBDBDBD);
+                  srcView.setTextSize(13);
+                  srcView.setMaxLines(2);
+                  srcView.setEllipsize(TextUtils.TruncateAt.START);
+
+                  dstView = new TextView(this);
+                  dstView.setTextColor(Color.WHITE);
+                  dstView.setTextSize(19);
+                  dstView.setMaxLines(3);
+                  dstView.setEllipsize(TextUtils.TruncateAt.START);
+                  dstView.setText("준비 중…");
+
+                  overlay.addView(srcView);
+                  overlay.addView(dstView);
+
+                  final WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                          PixelFormat.TRANSLUCENT);
+                  lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+                  lp.horizontalMargin = 0.03f;
+                  lp.y = dp(90);
+
+                  final float[] down = new float[1];
+                  final int[] startY = new int[1];
+                  overlay.setOnTouchListener((v, ev) -> {
+                      switch (ev.getAction()) {
+                          case MotionEvent.ACTION_DOWN:
+                              down[0] = ev.getRawY();
+                              startY[0] = lp.y;
+                              return true;
+                          case MotionEvent.ACTION_MOVE:
+                              lp.y = Math.max(0, startY[0] - (int) (ev.getRawY() - down[0]));
+                              wm.updateViewLayout(overlay, lp);
+                              return true;
+                          default:
+                              return false;
+                      }
+                  });
+
+                  wm.addView(overlay, lp);
+              }
+
+              private void stopCapture() {
+                  if (active != null) {
+                      active.set(false);
+                      active = null;
+                  }
+                  if (projection != null) {
+                      MediaProjection p = projection;
+                      projection = null;
+                      try {
+                          p.unregisterCallback(projectionCallback);
+                          p.stop();
+                      } catch (Exception ignored) {
+                      }
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  stopCapture();
+                  if (overlay != null && wm != null) {
+                      try {
+                          wm.removeView(overlay);
+                      } catch (Exception ignored) {
+                      }
+                  }
+                  overlay = null;
+                  srcView = null;
+                  dstView = null;
+                  super.onDestroy();
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+          }
+          LIVESUB_EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk LiveSub.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: LiveSub ${{ github.run_number }}
+          files: LiveSub.apk
